@@ -31,6 +31,7 @@ class FakeMeter:
     def __init__(self, state=mcs.Meter.State.LOW):
         self.updates = 0
         self.state = state
+        self.answering = True
 
     def update(self):
         self.updates += 1
@@ -83,6 +84,24 @@ class SaveState(StateFile):
                 "miners": {"a": 81, "b": None},
             },
         )
+
+    def test_an_unreadable_meter_has_no_rate_and_the_temperatures_still_count(self):
+        line, relay = mock.Mock(), FakeRelay()
+        line.value.return_value = mcs.Value.INACTIVE
+        meter = mcs.Meter(line)
+        rates = []
+        with mock.patch.object(mcs, "temps_for_miners", return_value={"a": [80]}):
+            for reading in (
+                mcs.Value.INACTIVE,
+                OSError("gpio read failed"),
+                mcs.Value.ACTIVE,
+            ):
+                line.value.side_effect = [reading]
+                mcs.step(meter, relay, ["a"])
+                rates.append(self.saved()["rate"])
+                self.assertEqual(self.saved()["miners"], {"a": 80})
+        self.assertEqual(rates, ["high", None, "low"])
+        self.assertEqual(relay.controlled_with, [80, 80, 80])
 
     def test_the_group_can_read_it_despite_the_services_umask(self):
         umask = os.umask(0o077)

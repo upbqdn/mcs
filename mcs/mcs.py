@@ -100,6 +100,8 @@ class Meter:
     def __init__(self, line: Line) -> None:
         self.line = line
         self.state = None
+        # Whether the last reading worked; `state` keeps the last one that did.
+        self.answering = True
 
         try:
             self.state = self._new_state()
@@ -122,6 +124,8 @@ class Meter:
             new_state = self._new_state()
         except Exception:
             log.warning("could not update the meter status")
+
+        self.answering = new_state is not None
 
         if self.state == new_state or new_state is None:
             return
@@ -213,11 +217,12 @@ def save_state(
     """Leave the current state in a file, for whoever wants to report or display it.
 
     Reporting happens outside this process so that the control loop never waits for a
-    network beyond the miners'. A miner that did not answer has no temperature.
+    network beyond the miners'. A miner that did not answer has no temperature, and a
+    meter that could not be read has no rate.
     """
     state = {
         "time": int(time.time()),
-        "rate": meter.state.name.lower(),
+        "rate": meter.state.name.lower() if meter.answering else None,
         "cooling": relay.is_on(),
         "miners": {ip: max(temps.get(ip) or [None]) for ip in ips},
     }
