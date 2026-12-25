@@ -1,4 +1,4 @@
-"""Tests for the control cycle's behaviour when miners do not answer.
+"""Tests for the control cycle, above all when miners do not answer.
 
 The regression these cover: `max()` of an empty list raised before `meter.update()`,
 so while every miner was unreachable the relay was left alone (correct) but metering
@@ -6,6 +6,9 @@ silently stopped (not correct). The HTTP call also had no timeout, so "unreachab
 could mean "blocks indefinitely" rather than "raises".
 """
 
+import json
+import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -13,16 +16,21 @@ from mcs import mcs
 
 
 class FakeRelay:
-    def __init__(self):
+    def __init__(self, on=False):
         self.controlled_with = []
+        self.on = on
 
     def control(self, temp):
         self.controlled_with.append(temp)
 
+    def is_on(self):
+        return self.on
+
 
 class FakeMeter:
-    def __init__(self):
+    def __init__(self, state=mcs.Meter.State.LOW):
         self.updates = 0
+        self.state = state
 
     def update(self):
         self.updates += 1
@@ -45,17 +53,68 @@ class ControlFromTemps(unittest.TestCase):
         self.assertEqual(relay.controlled_with, [])
 
 
-class Step(unittest.TestCase):
+class StateFile(unittest.TestCase):
+    """Points the state file at a temporary directory."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "state.json")
+        patch = mock.patch.object(mcs, "STATE_FILE", self.path)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def saved(self):
+        with open(self.path) as file:
+            return json.load(file)
+
+
+class SaveState(StateFile):
+    def test_reports_the_rate_the_relay_and_each_miners_hottest_reading(self):
+        meter = FakeMeter(mcs.Meter.State.HIGH)
+        with mock.patch.object(mcs.time, "time", return_value=1700000000.9):
+            mcs.save_state(meter, FakeRelay(on=True), ["a", "b"], {"a": [70, 81]})
+        self.assertEqual(
+            self.saved(),
+            {
+                "time": 1700000000,
+                "rate": "high",
+                "cooling": True,
+                "miners": {"a": 81, "b": None},
+            },
+        )
+
+    def test_the_group_can_read_it_despite_the_services_umask(self):
+        umask = os.umask(0o077)
+        self.addCleanup(os.umask, umask)
+        mcs.save_state(FakeMeter(), FakeRelay(), [], {})
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o640)
+
+
+class Step(StateFile):
+    def test_a_state_that_cannot_be_written_does_not_stop_the_control(self):
+        relay, meter = FakeRelay(), FakeMeter()
+        with mock.patch.object(
+            mcs, "temps_for_miners", return_value={"192.0.2.1": [110]}
+        ), mock.patch.object(mcs, "STATE_FILE", "/nonexistent/state.json"):
+            with self.assertRaises(OSError):
+                mcs.step(meter, relay, ["192.0.2.1"])
+        self.assertEqual(relay.controlled_with, [110])
+        self.assertEqual(meter.updates, 1)
+
     def test_meter_is_updated_when_no_miner_answers(self):
         relay, meter = FakeRelay(), FakeMeter()
-        with mock.patch.object(mcs, "temps_for_miners", return_value=[]):
+        with mock.patch.object(mcs, "temps_for_miners", return_value={}):
             mcs.step(meter, relay, ["192.0.2.1"])
         self.assertEqual(meter.updates, 1, "metering must continue while miners are down")
         self.assertEqual(relay.controlled_with, [])
+        self.assertEqual(self.saved()["miners"], {"192.0.2.1": None})
 
     def test_meter_is_updated_on_a_normal_cycle(self):
         relay, meter = FakeRelay(), FakeMeter()
-        with mock.patch.object(mcs, "temps_for_miners", return_value=[[100, 107]]):
+        with mock.patch.object(
+            mcs, "temps_for_miners", return_value={"192.0.2.1": [100, 107]}
+        ):
             mcs.step(meter, relay, ["192.0.2.1"])
         self.assertEqual(meter.updates, 1)
         self.assertEqual(relay.controlled_with, [107])
@@ -63,7 +122,9 @@ class Step(unittest.TestCase):
     def test_a_failing_meter_does_not_hide_that_the_relay_already_ran(self):
         relay, meter = FakeRelay(), mock.Mock()
         meter.update.side_effect = RuntimeError("gpio read failed")
-        with mock.patch.object(mcs, "temps_for_miners", return_value=[[110]]):
+        with mock.patch.object(
+            mcs, "temps_for_miners", return_value={"192.0.2.1": [110]}
+        ):
             with self.assertRaises(RuntimeError):
                 mcs.step(meter, relay, ["192.0.2.1"])
         self.assertEqual(relay.controlled_with, [110])
@@ -96,7 +157,11 @@ class MinerRequests(unittest.TestCase):
 
         with mock.patch.object(mcs.requests, "post", side_effect=answer):
             temps = mcs.temps_for_miners(["192.0.2.9", "192.0.2.10"])
-        self.assertEqual(len(temps), 1, "the reachable miner's readings must survive")
+        self.assertEqual(
+            temps,
+            {"192.0.2.10": [70] * 4},
+            "the reachable miner's readings must survive, under its own address",
+        )
 
 
 if __name__ == "__main__":

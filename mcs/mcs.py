@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import json
 import os
 import sys
+import time
 import logging as log
 
 from time import sleep
@@ -15,12 +17,15 @@ from requests.auth import HTTPDigestAuth
 import gpiod
 from gpiod.line import Direction, Value
 
+STATE_FILE = "/run/mcs/state.json"
+
 
 def flatten(array: list[list[Any]]) -> list[Any]:
     return [e for sub_array in array for e in sub_array]
 
 
-def temps_for_miners(ips: list[str]) -> list[list[int]]:
+def temps_for_miners(ips: list[str]) -> dict[str, list[int]]:
+    """The readings of each miner that answered, by address."""
     def temps_for_miner(hostname: str) -> list[int]:
         response = requests.post(
             "http://" + hostname + "/cgi-bin/miner_stats.cgi",
@@ -30,11 +35,11 @@ def temps_for_miners(ips: list[str]) -> list[list[int]]:
 
         return [response["STATS"][1]["temp2_" + str(i)] for i in range(1, 5)]
 
-    temps = []
+    temps = {}
 
     for ip in ips:
         try:
-            temps.append(temps_for_miner(ip))
+            temps[ip] = temps_for_miner(ip)
         except Exception:
             log.warning(f"could not retrieve temperatures from {ip}")
             continue
@@ -202,15 +207,43 @@ def control_from_temps(relay: "Relay", temps: list[list[int]]) -> bool:
     return True
 
 
+def save_state(
+    meter: "Meter", relay: "Relay", ips: list[str], temps: dict[str, list[int]]
+) -> None:
+    """Leave the current state in a file, for whoever wants to report or display it.
+
+    Reporting happens outside this process so that the control loop never waits for a
+    network beyond the miners'. A miner that did not answer has no temperature.
+    """
+    state = {
+        "time": int(time.time()),
+        "rate": meter.state.name.lower(),
+        "cooling": relay.is_on(),
+        "miners": {ip: max(temps.get(ip) or [None]) for ip in ips},
+    }
+    new = STATE_FILE + ".new"
+
+    with open(new, "w") as file:
+        json.dump(state, file)
+
+    # The service's umask is 0077; its group may read the state.
+    os.chmod(new, 0o640)
+    os.replace(new, STATE_FILE)
+
+
 def step(meter: "Meter", relay: "Relay", ips: list[str]) -> None:
     """Run one control cycle: read temperatures, drive the relay, update the meter.
+
+    The state is saved last, so a failure to write it cannot affect the control.
 
     The meter update is deliberately not conditional on the temperatures. Unreachable
     miners used to raise on max() of an empty list before this point, which silently
     stopped metering for as long as they stayed unreachable.
     """
-    control_from_temps(relay, temps_for_miners(ips))
+    temps = temps_for_miners(ips)
+    control_from_temps(relay, list(temps.values()))
     meter.update()
+    save_state(meter, relay, ips, temps)
 
 
 # # Main Logic
